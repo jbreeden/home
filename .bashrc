@@ -1,33 +1,36 @@
 #!/usr/bin/env bash
 
-if (( "${BASHRC_ONCE:=0}" == 0 )); then
-    [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+[ -f "$HOME/.confluent.bashrc" ] && source "$HOME/.confluent.bashrc"
 
-    export NODE_NO_WARNINGS=1
-
-    export PATH="\
+path="\
 $HOME/bin\
 :$HOME/.tools/bin\
+:$HOME/.local/bin\
 :$HOME/go/bin\
 :$HOME/.cargo/bin\
+:$HOME/Library/Python/3.9/bin\
 :/opt/homebrew/bin\
 :/usr/local/go/bin\
 :/usr/local/bin\
-:${PATH}"
-
-    export CLICOLOR=1 # For ls on BSD (so, OSX)
-    export GOPATH="$HOME/go"
-    export GOFLAGS=-buildvcs=false
-    export EDITOR='emacs -nw'
-    export HISTFILESIZE=50000
-    export HISTSIZE=50000
-    export HISTCONTROL=ignoreboth:erasedups
-
-    TERMINFO_GUESS1=/usr/share/terminfo
-    [ -f $TERMINFO_GUESS1 ] && export TERMINFO=$TERMINFO_GUESS1
-
-    export BASHRC_ONCE=1
+"
+if [[ "$PATH" != *"$path"* ]]; then
+    export PATH="${path}:${PATH}"
 fi
+unset path
+
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+
+export NODE_NO_WARNINGS=1
+export CLICOLOR=1 # For ls on BSD (so, OSX)
+export GOPATH="$HOME/go"
+export GOFLAGS=-buildvcs=false
+export EDITOR='emacs -nw'
+export HISTFILESIZE=50000
+export HISTSIZE=50000
+export HISTCONTROL=ignoreboth:erasedups
+
+TERMINFO_GUESS1=/usr/share/terminfo
+[ -f $TERMINFO_GUESS1 ] && export TERMINFO=$TERMINFO_GUESS1
 
 # Early return for non-interactive shells
 if [[ ! "$-" == *i* ]]; then
@@ -138,6 +141,9 @@ alias tf=terraform
 complete -F _fzf_cap_tmux t
 alias k=kubectl
 complete -F _fzf_cap_kubectl k
+if type go-grip &> /dev/null; then
+    alias grip=go-grip
+fi
 
 if test -f "$HOME"/.docker/init-bash.sh; then
     source "$HOME"/.docker/init-bash.sh
@@ -165,3 +171,5 @@ export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/bash_completion" ] && source "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
 
 test -f /Users/jared/.docker/init-bash.sh && /Users/jared/.docker/init-bash.sh || true # Added by Docker Desktop
+eval "$(uv generate-shell-completion bash)"
+eval "$(uvx --generate-shell-completion bash)"

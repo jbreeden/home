@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+#
+# Usage: jb-worktree [name]
+#
+# Create (or reuse) a git worktree at <repo-root>/.my/worktrees/<name>.
+# If <name> is an existing local or origin branch, the worktree checks it out;
+# otherwise a new branch <name> is created from the first of origin/main,
+# origin/master, main, master that exists (HEAD if none do).
+#
+# On a terminal, first prompts for a repo: the current one (if any) is the
+# default, followed by those found directly in ~/repos, ~/projects, or ~ (or ~
+# itself).
+#
+# Inside tmux (with a terminal on stdin & stdout), if the current window has
+# more than one pane, everything (including the prompts above) happens in a new
+# window instead, so the prompts get a full-size window. Then it switches to the
+# window named <repo>@<name> if there is one (discarding the new window).
+# Otherwise it lays out claude on the left, and emacs (opening magit-status) on
+# the right above a small terminal, in the window (renamed to <repo>@<name>).
+# Outside tmux, prints the worktree path.
+
+set -euo pipefail
+
+die() { echo "jb-worktree: $*" >&2; exit 1; }
+
+# Git repos directly under (or at) the usual roots, one path per line.
+list_repos() {
+  local roots=() r
+  for r in "$HOME/repos" "$HOME/projects" "$HOME"; do
+    [[ -d $r ]] && roots+=("$r")
+  done
+  find "${roots[@]}" -maxdepth 2 -name .git 2>/dev/null | sed 's|/\.git$||' | sort -u
+}
+
+# Prompt for a repo (fzf if available) and print its path. $1, if given, is the
+# current repo; it is listed first so it is the default.
+pick_repo() {
+  local current=${1:-} repos choice rc=0
+  repos=$(list_repos)
+  if [[ -n $current ]]; then
+    repos=$(printf '%s\n%s\n' "$current" "$repos" | awk 'NF && !seen[$0]++')
+  fi
+  [[ -n $repos ]] || die "not inside a git repository, and none found in ~/repos, ~/projects, or ~"
+  if command -v fzf >/dev/null 2>&1; then
+    choice=$(fzf --prompt 'Repo> ' --header $'Pick a repository\n' <<<"$repos") || rc=$?
+    [[ $rc -eq 0 ]] || exit 130
+  else
+    read -r -p "Repository path${current:+ [$current]}: " choice
+    choice=${choice:-$current}
+  fi
+  echo "$choice"
+}
+
+# --new-window is internal: we are the re-invocation running in a window we just
+# created, which is discarded if the name turns out to match an existing window.
+new_window=
+if [[ ${1:-} == --new-window ]]; then
+  new_window=1
+  shift
+fi
+
+# Inside a multi-pane tmux window, do all the prompting in a fresh window (which
+# is likely bigger than this pane) rather than here. That window then becomes
+# the worktree's window, so the rest of the script sees a single pane.
+if [[ -z $new_window && ${1:-} != --preview && -n ${TMUX:-} && -t 0 && -t 1 &&
+      $(tmux display-message -p -t "$TMUX_PANE" '#{window_panes}') != 1 ]]; then
+  printf -v rerun '%q --new-window %s' "$0" "${1:+$(printf '%q' "$1")}"
+  new_pane=$(tmux new-window -P -F '#{pane_id}' -c "$PWD")
+  # Exit the shell (closing the window) if prompting was cancelled; on errors
+  # leave it open so the message can be read.
+  tmux send-keys -t "$new_pane" "clear; $rerun; [ \$? -eq 130 ] && exit" Enter
+  exit 0
+fi
+
+if [[ ${1:-} != --preview && -t 0 && -t 1 ]]; then
+  current_repo=
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    # The main worktree's root, even when invoked from inside another worktree.
+    current_repo=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+  fi
+  repo=$(pick_repo "$current_repo")
+  [[ -d $repo ]] || die "not a directory: $repo"
+  cd "$repo"
+fi
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git repository"
+
+# The main worktree's root, even when invoked from inside another worktree.
+repo_root=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+[[ -n $repo_root ]] || die "could not determine repository root"
+
+# Keep <repo-root>/.my out of status/diffs via .git/info/exclude (shared by all
+# worktrees). Refuses to proceed if .my already has tracked files.
+ensure_my_excluded() {
+  local exclude
+  [[ -z $(git -C "$repo_root" ls-files -- .my) ]] || die ".my is tracked in $repo_root; refusing to hide it"
+  exclude=$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir)/info/exclude
+  grep -qxF '/.my/' "$exclude" 2>/dev/null && return 0
+  mkdir -p "$(dirname "$exclude")"
+  echo '/.my/' >>"$exclude"
+}
+
+fetched=
+fetch_origin() {
+  [[ -z $fetched ]] || return 0
+  fetched=1
+  git remote get-url origin >/dev/null 2>&1 || return 0
+  echo "Running git fetch..." >&2
+  git fetch --quiet origin >/dev/null 2>&1 || echo "jb-worktree: warning: git fetch failed; continuing" >&2
+}
+
+# The first of origin/main, origin/master, main, master that exists; prints
+# nothing if none do (callers then fall back to HEAD).
+default_base() {
+  local ref
+  for ref in refs/remotes/origin/main refs/remotes/origin/master refs/heads/main refs/heads/master; do
+    if git show-ref --verify --quiet "$ref"; then
+      echo "${ref#refs/heads/}" | sed 's|^refs/remotes/||'
+      return 0
+    fi
+  done
+}
+
+# One line per branch (local, plus origin-only), newest commit first:
+#   <full ref> TAB <name>
+# The ref is a hidden fzf field used by the preview and to recover the name;
+# a local branch wins over its origin counterpart.
+list_branches() {
+  git for-each-ref --sort=-committerdate --format='%(refname)' refs/heads refs/remotes/origin |
+    awk '
+      $0 == "refs/remotes/origin/HEAD" { next }
+      {
+        name = $0; sub(/^refs\/(heads|remotes\/origin)\//, "", name)
+        if (!(name in seen)) { order[++count] = name }
+        if (!(name in seen) || $0 ~ /^refs\/heads\//) ref[name] = $0
+        seen[name] = 1
+      }
+      END { for (i = 1; i <= count; i++) printf "%s\t%s\n", ref[order[i]], order[i] }'
+}
+
+# fzf preview for one full ref (invoked as: jb-worktree --preview <ref>).
+preview_branch() {
+  local ref=$1 short upstream behind ahead
+  short=${ref#refs/heads/}; short=${short#refs/remotes/origin/}
+
+  printf '\033[1;32m%s\033[0m\n' "$short"
+  git log -n 1 --date=short --format='Last commit: %an <%ae>, %ar (%ad)' "$ref"
+  if [[ $ref == refs/heads/* ]]; then
+    upstream=$(git for-each-ref --format='%(upstream:short) %(upstream:track)' "$ref")
+    [[ -z ${upstream// } ]] || echo "Upstream:    $upstream"
+  fi
+  read -r behind ahead < <(git rev-list --left-right --count "HEAD...$ref")
+  echo "vs HEAD:     $ahead ahead, $behind behind"
+  [[ ! -d $repo_root/.my/worktrees/$short ]] ||
+    echo "Worktree:    $repo_root/.my/worktrees/$short"
+
+  printf '\n\033[1mRecent commits\033[0m\n'
+  git log -n 10 --color=always --date=short \
+    --format='%C(yellow)%h%C(reset) %C(green)%ad%C(reset) %C(blue)%<(14,trunc)%an%C(reset) %s%C(auto)%d' "$ref"
+
+  printf '\n\033[1mChanges vs HEAD (merge-base diff)\033[0m\n'
+  git diff --stat=60 --color=always "HEAD...$ref" | tail -n 15
+}
+
+# fzf's --print-query output is the query, then the selected line if anything
+# matched (exit 0). No match (exit 1) means the query is a new branch name.
+prompt_name() {
+  if command -v fzf >/dev/null 2>&1; then
+    local out rc=0 self
+    printf -v self '%q' "$0"
+    out=$(list_branches | fzf --ansi --print-query \
+            --delimiter=$'\t' --with-nth=2.. --no-sort \
+            --prompt 'Worktree> ' \
+            --header $'Enter: pick a branch, or type a new name to create one\n' \
+            --preview "$self --preview {1}" --preview-window 'right,55%,border-left,<80(down,60%,border-top)') || rc=$?
+    case $rc in
+      0) sed -n '2p' <<<"$out" | cut -f1 | sed -E 's|^refs/(heads\|remotes/origin)/||' ;;
+      1) head -n 1 <<<"$out" ;;
+      *) exit 130 ;;
+    esac
+  else
+    local reply
+    read -r -p "Worktree name: " reply
+    echo "$reply"
+  fi
+}
+
+if [[ ${1:-} == --preview ]]; then
+  preview_branch "$2"
+  exit
+fi
+
+name=${1:-}
+if [[ -z $name ]]; then
+  [[ -t 0 && -t 1 ]] || die "usage: jb-worktree <name>"
+  fetch_origin # so the picker includes origin branches; prompt_name runs in a subshell
+  name=$(prompt_name)
+fi
+[[ -n $name ]] || die "worktree name is required"
+git check-ref-format --branch "$name" >/dev/null 2>&1 || die "invalid name: $name"
+
+# Path of any existing worktree (e.g. one made by a claude agent) that already
+# has <name> checked out; git won't let a branch be checked out twice.
+existing=$(git worktree list --porcelain | awk -v ref="refs/heads/$name" '
+  /^worktree / { dir = substr($0, 10) }
+  $0 == "branch " ref { print dir; exit }')
+
+path=$repo_root/.my/worktrees/$name
+
+if [[ -n $existing ]]; then
+  path=$existing
+  echo "Branch already checked out; using worktree: $path" >&2
+elif [[ -d $path ]]; then
+  echo "Worktree already exists: $path" >&2
+else
+  fetch_origin
+
+  ensure_my_excluded
+  mkdir -p "$(dirname "$path")"
+  if git show-ref --verify --quiet "refs/heads/$name"; then
+    git worktree add "$path" "$name" >&2
+  elif git show-ref --verify --quiet "refs/remotes/origin/$name"; then
+    git worktree add --track -b "$name" "$path" "origin/$name" >&2
+  else
+    base=$(default_base)
+    # --no-track: the new branch shouldn't treat origin/main as its upstream.
+    git worktree add --no-track -b "$name" "$path" ${base:+"$base"} >&2
+  fi
+fi
+
+if [[ -n ${TMUX:-} && -t 0 && -t 1 ]]; then
+  window_name="$(basename "$repo_root")@$name"
+  window_id=
+  while read -r id wname; do
+    if [[ $wname == "$window_name" ]]; then
+      window_id=$id
+      break
+    fi
+  done < <(tmux list-windows -F '#{window_id} #{window_name}')
+
+  if [[ -z $window_id ]]; then
+    # Reuse this window (single pane, by now); its shell picks up the queued
+    # keys once we exit.
+    window_id=$(tmux display-message -p -t "$TMUX_PANE" '#{window_id}')
+    left_pane=$TMUX_PANE
+    tmux rename-window -t "$window_id" "$window_name"
+    # Each window gets its own emacs server, named after the window. Every pane
+    # exports EMACS_SOCKET_NAME so emacsclient (e.g. run by claude) finds it.
+    server=$(printf '%s' "$window_name" | tr -c 'A-Za-z0-9._-' '_')
+    # Unix socket paths are length-limited (~104 bytes on macOS, and TMPDIR is
+    # long), so truncate long names and append a short hash to keep them unique.
+    max_server_len=40
+    if [ "${#server}" -gt "$max_server_len" ]; then
+        hash=$(printf '%s' "$server" | shasum | cut -c1-8)
+        server="${server:0:$((max_server_len - 9))}-$hash"
+    fi
+    printf -v cd_cmd 'cd %q && export EMACS_SOCKET_NAME=%q && clear && claude' "$path" "$server"
+    right_pane=$(tmux split-window -h -P -F '#{pane_id}' -t "$left_pane" -c "$path" -e "EMACS_SOCKET_NAME=$server")
+    tmux split-window -v -l 10 -t "$right_pane" -c "$path" -e "EMACS_SOCKET_NAME=$server" # plain terminal under emacs
+    tmux send-keys -t "$left_pane" "$cd_cmd" Enter
+    tmux send-keys -t "$right_pane" "emacs -nw --eval '(progn (setq server-name \"$server\") (server-start) (magit-status))'" Enter
+    tmux select-pane -t "$left_pane"
+    tmux select-window -t "$window_id"
+  else
+    tmux select-window -t "$window_id"
+    # The window we prompted in is no longer needed.
+    [[ -z $new_window ]] || tmux kill-window -t "$TMUX_PANE"
+  fi
+else
+  echo "$path"
+fi

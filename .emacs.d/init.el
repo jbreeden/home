@@ -40,6 +40,7 @@
 (setq-default require-final-newline t)
 (setq-default eldoc-echo-area-prefer-doc-buffer t)
 (setq-default use-short-answers t)
+(setq-default ediff-split-window-function 'split-window-horizontally)
 
 (progn ; Keep "custom" variables separate from this init file
   (setq-default custom-file "~/.emacs.d/custom.el")
@@ -88,6 +89,8 @@
 (bind-key* "C-c ," 'unbury-buffer)
 (bind-key* "C-c b" 'switch-to-buffer)
 (bind-key* "C-c C-g" 'reload-major-mode)
+(bind-key* "C-c r" 'revert-buffer)
+(bind-key* "C-c C-r" 'revert-buffer)
 
 ; M-{n,p} find the "next error" (works with ripgrep/deadgrep results
 (bind-key "M-n" 'next-error)
@@ -388,7 +391,9 @@
   :commands (eslint-fix))
 
 (use-package markdown-mode
-  :ensure t)
+  :ensure t
+  :config
+  (setq markdown-css-paths (list (concat "file://" (getenv "HOME") "/home/.emacs.d/markdown-preview.css"))))
 
 (use-package terraform-mode
   :ensure t)
@@ -516,3 +521,51 @@
 
 ;; Advising kill-ring-save
 (advice-add 'kill-ring-save :around 'ad-pbcopy-on-kill)
+
+(defun my/find-file-at-point-dwim ()
+  "Visit the file named at point without prompting if it exists locally.
+A trailing \":<num>\" (optionally followed by \":<col>\") or \"#L<num>\"
+jumps to that line.  Otherwise fall back to the regular
+`find-file-at-point' prompt."
+  (interactive)
+  (require 'ffap)
+  (let* ((chars "[:alnum:]_./~+@%:#,=-")
+         (spec-re "\\`\\(.+?\\)\\(?::\\|#L\\)\\([0-9]+\\)\\(?::[0-9]+\\)?\\(?::.*\\)?\\'")
+         ;; Grab the whole token ourselves: `ffap-guesser' drops the
+         ;; basename when it is followed by "#L<num>".
+         (token (save-excursion
+                  (let ((end (progn (skip-chars-forward chars) (point)))
+                        (beg (progn (skip-chars-backward chars) (point))))
+                    (when (< beg end)
+                      (buffer-substring-no-properties beg end)))))
+         (token (and token (replace-regexp-in-string "[:,.]+\\'" "" token)))
+         (line nil)
+         (name (when token
+                 (if (string-match spec-re token)
+                     (progn
+                       (setq line (string-to-number (match-string 2 token)))
+                       (match-string 1 token))
+                   token)))
+         (file (and name
+                    (not (ffap-url-p name))
+                    (not (file-remote-p name))
+                    (expand-file-name name))))
+    (if (and file (file-exists-p file) (not (file-directory-p file)))
+        (progn
+          (find-file file)
+          (when line
+            (goto-char (point-min))
+            (forward-line (1- line))))
+      (call-interactively #'find-file-at-point))))
+
+(use-package grip-mode
+  :ensure t
+  ;; To auto-start grip-mode for markdown files
+  ;; :hook ((markdown-mode . grip-mode))
+  :config
+  ;; Optional: Force it to open in a specific browser instead of system default
+  ;; (setq grip-url-browser "google-chrome")
+
+  ;; Optional: Update only on save to save API call limits/performance
+  ;; (setq grip-update-after-change nil)
+  )

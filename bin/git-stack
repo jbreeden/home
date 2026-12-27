@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+
+
+git log --decorate-refs=refs/heads --format='%D' origin/main... | awk '$0 != ""'

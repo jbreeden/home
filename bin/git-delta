@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+#
+# Summarizes a change as markdown tables of added/removed lines by category.
+#
+# Usage: git delta [<revision range> | <GitHub PR URL>]
+
+output_filter="cat"
+if test -t 1 && type -t glow &>/dev/null; then
+    output_filter="glow -w 0"
+fi
+
+{
+    if git rev-parse origin/main &> /dev/null; then
+        base=origin/main
+    elif git rev-parse origin/master &> /dev/null; then
+        base=origin/master
+    else
+        base=HEAD~
+    fi
+
+    range="${1:-${base}...HEAD}"
+
+    if [[ "$1" =~ ^https://[^/]+/[^/]+/[^/]+/pull/[0-9]+ ]]; then
+        pr_url="${BASH_REMATCH[0]}"
+    fi
+
+    # Emits "added<TAB>removed<TAB>path" lines for the whole change: the combined
+    # diff of a range, or the one commit of a single revision.
+    numstat() {
+        if [[ -n "$pr_url" ]]; then
+            gh pr view "$pr_url" --json files \
+               --jq '.files[] | [.additions, .deletions, .path] | @tsv'
+        elif [[ "$range" == *..* ]]; then
+            git diff --numstat "$range"
+        else
+            git show --format='' --numstat "$range"
+        fi
+    }
+
+    # Fail fast if there's nothing to summarize.
+    if [[ -n "$pr_url" ]]; then
+        if ! error="$(gh pr view "$pr_url" --json number 2>&1 > /dev/null)"; then
+            echo "git-delta: can't resolve ${pr_url} as a GitHub PR: ${error%%$'\n'*}" >&2
+            exit 1
+        fi
+    elif ! error="$(git rev-list --max-count=1 "$range" 2>&1 > /dev/null)"; then
+        echo "git-delta: '${range}' is not a GitHub PR URL or a git revision range: ${error%%$'\n'*}" >&2
+        exit 1
+    fi
+
+    # Emits "- <short sha> (<local branches>) <subject>" lines, oldest first.
+    # Branches are only decorated for a local range, since a PR's refs aren't
+    # necessarily local.
+    commits() {
+        if [[ -n "$pr_url" ]]; then
+            gh pr view "$pr_url" --json commits \
+               --jq '.commits[] | "- \(.oid[0:7]) \(.messageHeadline)"'
+        else
+            git show --no-patch --reverse --decorate-refs=refs/heads \
+                --format='%h%x1f%D%x1f%s' "$range" |
+                while IFS=$'\x1f' read -r short refs subject; do
+                    printf -- '- %s%s %s\n' "$short" "${refs:+ ($refs)}" "$subject"
+                done
+        fi
+    }
+
+    printf '\n# Commits\n\n'
+    commits
+
+    numstat | awk '
+      function capture_details(cat,    n) {
+        n = files_by_cat[cat] + 0
+        total[added] += $1
+        total[removed] += $2
+        delta[cat, added] += $1
+        delta[cat, removed] += $2
+        files[cat, n, added] = $1
+        files[cat, n, removed] = $2
+        files[cat, n, name] = $3
+        files_by_cat[cat]++
+        if (length($3) > max_name_len) max_name_len = length($3)
+      }
+
+      BEGIN {
+        FS = "\t"
+        impl = "Implementation"
+        tests = "Tests"
+        docs = "Docs"
+        misc = "Miscellaneous"
+        added = "added"
+        removed = "removed"
+        name = "name"
+        categories[0] = impl
+        categories[1] = tests
+        categories[2] = docs
+        categories[3] = misc
+      }
+
+      $3 ~ /((^|\/)tests?\/|\/test|\/Test)/ {
+        capture_details(tests)
+        next
+      }
+
+      $3 ~ /.md$/ {
+        capture_details(docs)
+        next
+      }
+
+      $3 ~ /.(sql|py|ts|js|sh|bash|java|go|c|cpp|cc|h|rs)$/ {
+        capture_details(impl)
+        next
+      }
+
+      {
+        capture_details(misc)
+      }
+
+      END {
+        row_fmt = "|%-16s|%12s|%12s|%10s|\n"
+        # The file column is as wide as the longest path so every table lines up.
+        file_row_fmt = sprintf("|%%12s|%%12s|%%-%ds|\n", max_name_len < 4 ? 4 : max_name_len)
+
+        printf("\n# Breakdown\n\n")
+
+        printf(row_fmt, "**Category**", "**Added**", "**Removed**", "**Net**")
+        printf(row_fmt, ":---", "---:", "---:", "---:")
+
+        for (c = 0; c < length(categories); c++) {
+          cat = categories[c]
+          printf(row_fmt,
+                 cat,
+                 sprintf("+%d", delta[cat, added]),
+                 sprintf("-%d", delta[cat, removed]),
+                 sprintf("%d", delta[cat, added] - delta[cat, removed]))
+        }
+
+        printf(row_fmt, "---", "---", "---", "---")
+        printf(row_fmt,
+               "**Total**",
+               sprintf("**+%d**", total[added]),
+               sprintf("**-%d**", total[removed]),
+               sprintf("**%d**", total[added] - total[removed]))
+
+        print "\n## Details"
+        printf("<details><summary>Full change details</summary>\n")
+        for (c = 0; c < length(categories); c++) {
+          cat = categories[c]
+          printf("\n### %s\n\n", cat)
+          if (files_by_cat[cat] + 0 == 0) {
+            printf("*None*\n")
+          } else {
+            printf(file_row_fmt, "**Added**", "**Removed**", "**File**")
+            printf(file_row_fmt, "---:", "---:", ":---")
+            for (i = 0; i < files_by_cat[cat]; i++) {
+              printf(file_row_fmt,
+                     sprintf("+%s", files[cat, i, added]),
+                     sprintf("-%s", files[cat, i, removed]),
+                     files[cat, i, name])
+            }
+          }
+          printf("\n")
+        }
+        printf("</details>\n")
+      }
+    '
+} | { $output_filter; }
