@@ -101,6 +101,7 @@ if ! shopt -oq posix; then
     fi
 fi
 
+type docker &>/dev/null && source <(docker completion bash)
 type kubectl &>/dev/null && source <(kubectl completion bash)
 type minikube &>/dev/null && source <(minikube completion bash)
 type helm &>/dev/null && source <(helm completion bash)

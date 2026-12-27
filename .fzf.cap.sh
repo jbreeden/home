@@ -1,6 +1,6 @@
 # This script wraps all existing compspecs with fzf.
 
-FZF_CAP_DEFAULT_OPTS="-0 -1 --height=~80% --layout=reverse"
+FZF_CAP_DEFAULT_OPTS="-0 -1 -m --height=~80% --layout=reverse"
 
 # HACK (copied from fzf):
 # We query the device status, after running fzf, via `printf '\e[5n'`.
@@ -16,8 +16,10 @@ function _fzf_cap_redraw_line() {
 function _fzf_cap_refine_compreply() {
     local ORIG_COMPREPLY=( "${COMPREPLY[@]}" )
     COMPREPLY=()
-    while read -r line; do
-        # TODO: SPECIAL CASE FOR COBRA COMMANDS.
+
+    # Process completions with fzf
+    while IFS= read -r line; do
+        # Handle Cobra-style command descriptions (remove trailing parenthesized descriptions)
         # They add description output when there are multiple matches,
         # and omit them when there is only one match so the completion
         # works as expected. Since we're refining the list with fzf
@@ -33,6 +35,7 @@ function _fzf_cap_refine_compreply() {
             line="${BASH_REMATCH[1]}"
         fi
 
+        # Combine multiple selections into a single space-separated string as the final result
         if [[ "$line" ]]; then
             if [[ -z "$COMPREPLY" ]]; then
                 COMPREPLY="$line"
@@ -44,7 +47,7 @@ function _fzf_cap_refine_compreply() {
         printf '%s\n' "${ORIG_COMPREPLY[@]}" |
             sort |
             uniq |
-            FZF_DEFAULT_OPTS="$FZF_CAP_DEFAULT_OPTS" fzf "$@"
+            FZF_DEFAULT_OPTS="$FZF_CAP_DEFAULT_OPTS" fzf
     )
 }
 
@@ -75,14 +78,20 @@ function _fzf_cap() {
             ;;
     esac
 
+    # If we still have no completions, fall back to compgen
     if [[ "${#COMPREPLY}" == 0 ]]; then
-        printf '\e[s'
-        printf '\e[u'
-        while read -r line; do
-            [[ "$line" ]] && COMPREPLY+=( "$line" )
+        local fallback_completions=()
+        while IFS= read -r line; do
+            [[ "$line" ]] && fallback_completions+=("$line")
         done < <( compgen $opts "$2" )
+
+        # Only use fallback if we actually got completions
+        if [[ ${#fallback_completions[@]} -gt 0 ]]; then
+            COMPREPLY=( "${fallback_completions[@]}" )
+        fi
     fi
 
+    # If still no completions, return early
     if [[ "${#COMPREPLY}" == 0 ]]; then
         return 0
     fi
@@ -128,3 +137,4 @@ function _fzf_cap-I() {
 
 # Completion handling for the initial (-I) word of a command
 complete -I -o filenames -o default -o bashdefault -F _fzf_cap-I
+
